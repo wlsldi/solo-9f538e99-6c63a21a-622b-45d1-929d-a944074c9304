@@ -41,8 +41,8 @@ from .schemas import (
     TrainingRequest,
     TrainingResult,
 )
+from .pool import WorkerLease
 from .worker import DualProcessGroup, WorkerFailure
-
 DEFAULT_REUSE_SEGMENT_LIMIT = int(
     os.environ.get("CALIBRATION_REUSE_SEGMENT_LIMIT", "4")
 )
@@ -55,6 +55,7 @@ __all__ = [
     "DEFAULT_REUSE_SEGMENT_LIMIT",
     "WorkerFailure",
     "run_drill",
+    "run_leased_drill",
 ]
 
 
@@ -373,8 +374,32 @@ def _retry_scale(scale: float) -> float:
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
-def run_drill(request: TrainingRequest, fallback_limits: RetryLimits) -> TrainingResult:
-    """Execute the two-process mixed-precision drill and return the outcome."""
+def run_drill(
+    request: TrainingRequest,
+    fallback_limits: RetryLimits,
+    workers: DualProcessGroup | None = None,
+) -> TrainingResult:
+    """Execute the two-process mixed-precision drill and return the outcome.
+
+    ``workers`` is the leased worker pair for this request.  Both the first
+    round and the optional halved retry run in that same pair.  When ``workers``
+    is omitted (standalone use, e.g. rehearsal scripts), a pair is leased from
+    the shared pool for the duration of this call.
+    """
+    if workers is None:
+        from .pool import get_pool
+
+        with get_pool().acquire() as lease:
+            return run_drill(request, fallback_limits, lease.group)
+    return _run_drill(request, fallback_limits, workers)
+
+
+def _run_drill(
+    request: TrainingRequest,
+    fallback_limits: RetryLimits,
+    workers: DualProcessGroup,
+) -> TrainingResult:
+    """Drill body; the caller owns the worker pair's lifecycle."""
     limits = (
         request.retry_limits if request.retry_limits is not None else fallback_limits
     )
@@ -413,43 +438,58 @@ def run_drill(request: TrainingRequest, fallback_limits: RetryLimits) -> Trainin
             state_restored=False,
         )
 
-    with DualProcessGroup([group.process_id for group in groups]) as workers:
-        first = _execute_round(
-            workers, groups, original_parameters, float(request.scale), round_number=1
-        )
+    first = _execute_round(
+        workers, groups, original_parameters, float(request.scale), round_number=1
+    )
 
-        if not first.overflowed:
-            rounds.append(_round_report(first, outcome="applied", discarded=False))
-            return updated("updated", first)
+    if not first.overflowed:
+        rounds.append(_round_report(first, outcome="applied", discarded=False))
+        return updated("updated", first)
 
-        # Either side overflowed: both sides discard this round's FP16 gradients.
+    # Either side overflowed: both sides discard this round's FP16 gradients.
+    rounds.append(_round_report(first, outcome="discarded_overflow", discarded=True))
+
+    plan, reuse_payload = plan_retry(first, limits)
+    retry_scale = _retry_scale(first.scale)
+    if not plan.within_budgets:
+        rounds.append(_skipped_round(first, plan, retry_scale))
+        return rolled_back("rolled_back_retry_budget")
+
+    # The retry runs in the *same* two processes as round 1.
+    second = _execute_round(
+        workers,
+        groups,
+        original_parameters,
+        retry_scale,
+        round_number=2,
+        reuse=reuse_payload,
+    )
+    if second.overflowed:
         rounds.append(
-            _round_report(first, outcome="discarded_overflow", discarded=True)
-        )
-
-        plan, reuse_payload = plan_retry(first, limits)
-        retry_scale = _retry_scale(first.scale)
-        if not plan.within_budgets:
-            rounds.append(_skipped_round(first, plan, retry_scale))
-            return rolled_back("rolled_back_retry_budget")
-
-        second = _execute_round(
-            workers,
-            groups,
-            original_parameters,
-            retry_scale,
-            round_number=2,
-            reuse=reuse_payload,
-        )
-        if second.overflowed:
-            rounds.append(
-                _round_report(
-                    second, outcome="rolled_back_overflow", discarded=True, plan=plan
-                )
+            _round_report(
+                second, outcome="rolled_back_overflow", discarded=True, plan=plan
             )
-            return rolled_back("rolled_back_overflow")
-
-        rounds.append(
-            _round_report(second, outcome="applied", discarded=False, plan=plan)
         )
-        return updated("updated_after_retry", second)
+        return rolled_back("rolled_back_overflow")
+
+    rounds.append(_round_report(second, outcome="applied", discarded=False, plan=plan))
+    return updated("updated_after_retry", second)
+
+
+def run_leased_drill(
+    request: TrainingRequest, fallback_limits: RetryLimits, lease: WorkerLease
+) -> TrainingResult:
+    """Run one request on a leased pair and report whether it stayed healthy.
+
+    A worker fault (exit, timeout, unusable report) marks the pair unhealthy so
+    the pool retires it instead of reusing it for a later request.  Any other
+    exception (e.g. a numeric rejection) leaves the pair healthy.
+    """
+    healthy = True
+    try:
+        return _run_drill(request, fallback_limits, lease.group)
+    except WorkerFailure:
+        healthy = False
+        raise
+    finally:
+        lease.release(healthy=healthy)

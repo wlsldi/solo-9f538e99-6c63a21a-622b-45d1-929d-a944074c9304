@@ -258,7 +258,19 @@ class TrainingResult(BaseModel):
     state_restored: bool
 
 
+class WorkerPoolStatus(BaseModel):
+    """Worker-pair pool status reported by ``/health``."""
+
+    max_pairs: int
+    live_pairs: int
+    idle_pairs: int
+    leased_pairs: int
+    waiting_requests: int
+    idle_worker_pids: list[int]
+
+
 class HealthResponse(BaseModel):
     status: str
     fp16_max: float
     retry_limits: RetryLimits
+    worker_pool: WorkerPoolStatus | None = None
